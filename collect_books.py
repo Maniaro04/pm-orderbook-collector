@@ -25,6 +25,9 @@ Output (default folder: data/books):
     books_P_YYYY-MM-DD.jsonl.gz   one line per Polymarket token per snapshot
     meta_K.jsonl.gz, meta_P.jsonl.gz   the full market description, written once per market
     collector.log, status.json    what happened, and when the last snapshot was taken
+    dropped_P_YYYY-MM-DD.jsonl    Polymarket markets taken off the list (game started, or no
+                                  book 10 snapshots in a row), with the reason
+    excluded_P.json               those markets, so they are never picked again
 
 A line is written only when a market's book has changed since its last line (and at
 least every 15 minutes). cycles_<date>.jsonl lists every snapshot taken, so a market
@@ -412,6 +415,11 @@ def poly_list_markets(http, base, log, days_ahead, max_pages, min_volume):
             end = parse_time(m.get("endDate"))
             if end is None:
                 continue
+            # Sports: endDate is often days after the game, but the book closes when the
+            # game starts ("clearBookOnStart"). Skip games that have already started.
+            start = parse_time(m.get("gameStartTime"))
+            if start is not None and start <= now:
+                continue
             evs = m.get("events") or []
             group = ""
             if evs and isinstance(evs[0], dict):
@@ -421,6 +429,7 @@ def poly_list_markets(http, base, log, days_ahead, max_pages, min_volume):
                 "group": group or str(m.get("slug") or m.get("id")),
                 "volume": fnum(m.get("volumeNum"), fnum(m.get("volume"))),
                 "end": end,
+                "start": start,
                 "raw": m,
             })
         if not nxt or not items or nxt == cursor:
@@ -444,8 +453,11 @@ def parse_poly_book(b, depth):
     return levels(b.get("bids"), True), levels(b.get("asks"), False)
 
 
-def poly_fetch_books(http, base, tokens, depth):
-    """-> (rows, n_failed) using the batch endpoint POST /books."""
+def poly_fetch_books(http, base, tokens, depth, missing=None):
+    """-> (rows, n_failed) using the batch endpoint POST /books.
+    If `missing` is a list, the ids of tokens left out of an otherwise successful answer
+    (closed or removed books) are appended to it. Whole requests that fail (network,
+    HTTP errors) are counted as failed but not listed, since they say nothing about the market."""
     rows, failed = [], 0
     for i in range(0, len(tokens), 100):
         chunk = tokens[i:i + 100]
@@ -466,7 +478,10 @@ def poly_fetch_books(http, base, tokens, depth):
             if b.get("last_trade_price") not in (None, ""):
                 row["last_trade"] = fnum(b.get("last_trade_price"), None)
             rows.append(row)
-        failed += len([t for t in chunk if t not in seen])
+        gone = [t for t in chunk if t not in seen]
+        failed += len(gone)
+        if missing is not None:
+            missing.extend(gone)
     return rows, failed
 
 
@@ -529,9 +544,12 @@ class Universe:
         self.venue, self.out_dir, self.max, self.log = venue, out_dir, max_markets, log
         self.keep_after = timedelta(hours=keep_after_h)
         self.lock = threading.Lock()
-        self.tracked = {}                 # id -> {"group","end","volume"}
+        self.tracked = {}                 # id -> {"group","end","volume","start"}
+        self.excluded = {}                # id -> {"ts","reason"}: dropped markets, never picked again
+        self.fails = {}                   # id -> books missing in a row
         self.meta_path = os.path.join(out_dir, "meta_%s.jsonl.gz" % venue)
         self.state_path = os.path.join(out_dir, "tracked_%s.json" % venue)
+        self.excluded_path = os.path.join(out_dir, "excluded_%s.json" % venue)
         self._load()
 
     def _load(self):
@@ -541,19 +559,85 @@ class Universe:
             with open(self.state_path, encoding="utf-8") as f:
                 for k, v in json.load(f).items():
                     v["end"] = parse_time(v.get("end"))
+                    v["start"] = parse_time(v.get("start"))
                     self.tracked[k] = v
             self.log("%s: resumed with %d tracked markets" % (self.venue, len(self.tracked)))
         except Exception as e:
             self.log("%s: could not read saved state (%s); starting fresh" % (self.venue, e))
+        if os.path.exists(self.excluded_path):
+            try:
+                with open(self.excluded_path, encoding="utf-8") as f:
+                    self.excluded = json.load(f)
+                self.log("%s: %d markets on the excluded list" % (self.venue, len(self.excluded)))
+            except Exception as e:
+                self.log("%s: could not read the excluded list (%s)" % (self.venue, e))
 
     def _save(self):
         tmp = self.state_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({k: {"group": v["group"], "volume": v["volume"],
                            "end": iso(v["end"]) if v.get("end") else None,
+                           "start": iso(v["start"]) if v.get("start") else None,
                            "forced": v.get("forced", False)}
                        for k, v in self.tracked.items()}, f)
         os.replace(tmp, self.state_path)
+        # forget exclusions older than 30 days (those markets are long settled)
+        cutoff = iso(now_utc() - timedelta(days=30))
+        self.excluded = {k: v for k, v in self.excluded.items() if v.get("ts", "") >= cutoff}
+        tmp = self.excluded_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.excluded, f)
+        os.replace(tmp, self.excluded_path)
+
+    def drop(self, ids, reason):
+        """Stop tracking `ids`, never pick them again, and log each one to
+        dropped_<venue>_<date>.jsonl (time, id, group, reason). Frees their slots for
+        new markets at the next refresh."""
+        ids = [i for i in ids if i in self.tracked and not self.tracked[i].get("forced")]
+        if not ids:
+            return 0
+        ts = iso(now_utc())
+        with self.lock:
+            lines = []
+            for i in ids:
+                t = self.tracked.pop(i, None)
+                if t is None:
+                    continue
+                self.fails.pop(i, None)
+                self.excluded[i] = {"ts": ts, "reason": reason}
+                lines.append(json.dumps({"ts": ts, "venue": self.venue, "id": i, "group": t.get("group"),
+                                         "reason": reason,
+                                         "start": iso(t["start"]) if t.get("start") else None,
+                                         "end": iso(t["end"]) if t.get("end") else None},
+                                        separators=(",", ":")))
+            try:
+                with open(os.path.join(self.out_dir, "dropped_%s_%s.jsonl" % (self.venue, ts[:10])),
+                          "a", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+            except Exception as e:
+                self.log("%s: could not log dropped markets (%s)" % (self.venue, e))
+            self._save()
+        self.log("%s: dropped %d markets (%s); their slots are refilled at the next refresh"
+                 % (self.venue, len(lines), reason))
+        return len(lines)
+
+    def note_failures(self, ok_ids, missing_ids, max_fails):
+        """Count books missing in a row; drop a market once it reaches `max_fails`."""
+        for i in ok_ids:
+            self.fails.pop(i, None)
+        bad = []
+        for i in missing_ids:
+            self.fails[i] = self.fails.get(i, 0) + 1
+            if max_fails and self.fails[i] >= max_fails:
+                bad.append(i)
+        return self.drop(bad, "no book %d times in a row" % max_fails) if bad else 0
+
+    def drop_started(self, grace_min=0.0):
+        """Drop markets whose game has started (Polymarket clears the book at the start)."""
+        cutoff = now_utc() - timedelta(minutes=grace_min)
+        with self.lock:
+            ids = [i for i, t in self.tracked.items() if t.get("start") and t["start"] <= cutoff]
+        return self.drop(ids, "game started") if ids else 0
 
     def ids(self):
         with self.lock:
@@ -575,13 +659,16 @@ class Universe:
             for i, t in list(self.tracked.items()):
                 if i in by_id and not t.get("forced"):
                     t["end"] = by_id[i]["end"]
+                    if by_id[i].get("start"):
+                        t["start"] = by_id[i]["start"]
                 if t.get("end") and now > t["end"] + self.keep_after and not (alive and i in alive):
                     del self.tracked[i]
                     n_ended += 1
             n_before = len(self.tracked)
             n_forced = sum(1 for t in self.tracked.values() if t.get("forced"))
             slots = self.max - (n_before - n_forced)
-            new = choose(candidates, self.tracked, slots, per_group, tail_share, min_volume, rng)
+            pool = [m for m in candidates if m["id"] not in self.excluded]
+            new = choose(pool, self.tracked, slots, per_group, tail_share, min_volume, rng)
             if new:
                 with gzip.open(self.meta_path, "at", encoding="utf-8") as f:
                     for m in new:
@@ -589,7 +676,8 @@ class Universe:
                                             "group": m["group"], "stratum": m.get("stratum"),
                                             "market": m["raw"]}, separators=(",", ":")) + "\n")
                 for m in new:
-                    self.tracked[m["id"]] = {"group": m["group"], "volume": m["volume"], "end": m["end"]}
+                    self.tracked[m["id"]] = {"group": m["group"], "volume": m["volume"], "end": m["end"],
+                                             "start": m.get("start")}
             self._save()
             self.log("%s: %d candidates, %d tracked (+%d new, %d ended)" % (
                 self.venue, len(candidates), len(self.tracked), len(new), n_ended))
@@ -795,6 +883,7 @@ def cmd_run(a):
     while not stop.is_set():
         t0 = time.monotonic()
         res = {}
+        missing_p = []
 
         def do_k():
             ids = uni_k.ids()
@@ -802,7 +891,7 @@ def cmd_run(a):
 
         def do_p():
             ids = uni_p.ids()
-            res["P"] = poly_fetch_books(http_p, a.clob_base, ids, a.depth) if ids else ([], 0)
+            res["P"] = poly_fetch_books(http_p, a.clob_base, ids, a.depth, missing_p) if ids else ([], 0)
 
         threads = [threading.Thread(target=do_k), threading.Thread(target=do_p)]
         for t in threads:
@@ -810,6 +899,12 @@ def cmd_run(a):
         for t in threads:
             t.join()
         (rk, fk), (rp, fp) = res.get("K", ([], 0)), res.get("P", ([], 0))
+        # free Polymarket slots held by games that started or books that keep coming back empty
+        try:
+            uni_p.note_failures([r["id"] for r in rp], missing_p, a.poly_max_fails)
+            uni_p.drop_started(a.poly_start_grace_min)
+        except Exception as e:
+            log("Polymarket drop check failed: %s: %s" % (type(e).__name__, e))
         wk, wp = changed_only("K", rk), changed_only("P", rp)
         took = time.monotonic() - t0
         try:
@@ -869,6 +964,10 @@ def main(argv=None):
     p.add_argument("--poly-min-volume", type=float, default=1000, help="dollars")
     p.add_argument("--keep-after-hours", type=float, default=6,
                    help="keep recording this long after the listed end (covers in-play on Polymarket)")
+    p.add_argument("--poly-max-fails", type=int, default=10,
+                   help="drop a Polymarket market after this many snapshots in a row without a book (0 = never)")
+    p.add_argument("--poly-start-grace-min", type=float, default=0,
+                   help="drop a Polymarket sports market this many minutes after gameStartTime")
     p.add_argument("--refresh-min", type=float, default=30, help="minutes between market-list refreshes")
     p.add_argument("--pairs", help="CSV with columns kalshi_ticker, poly_token_id to always track")
     p.add_argument("--kalshi-max-pages", type=int, default=400)

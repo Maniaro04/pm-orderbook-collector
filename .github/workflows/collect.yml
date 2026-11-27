@@ -34,14 +34,15 @@ jobs:
           gh release view state >/dev/null 2>&1 || gh release create state --latest=false \
             --title "Collector state" --notes "Tracked markets, market descriptions, last status and an index of all data files. Rewritten by every run."
           gh release download state -D data/books --clobber \
-            -p tracked_K.json -p tracked_P.json -p meta_K.jsonl.gz -p meta_P.jsonl.gz || echo "no saved state yet"
+            -p tracked_K.json -p tracked_P.json -p meta_K.jsonl.gz -p meta_P.jsonl.gz \
+            -p excluded_K.json -p excluded_P.json || echo "no saved state yet"
           ls -la data/books
 
       - name: Collect
         run: |
           mkdir -p /tmp/up
           upload() {
-            for f in data/books/books_*.jsonl.gz data/books/cycles_*.jsonl; do
+            for f in data/books/books_*.jsonl.gz data/books/cycles_*.jsonl data/books/dropped_*.jsonl; do
               [ -f "$f" ] || continue
               b=$(basename "$f")
               day=$(echo "$b" | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' | head -1)
@@ -53,7 +54,7 @@ jobs:
               gh release upload "$tag" "$out" --clobber
               rm -f "$out"
             done
-            for f in tracked_K.json tracked_P.json meta_K.jsonl.gz meta_P.jsonl.gz status.json; do
+            for f in tracked_K.json tracked_P.json meta_K.jsonl.gz meta_P.jsonl.gz excluded_K.json excluded_P.json status.json; do
               [ -f "data/books/$f" ] && cp "data/books/$f" "/tmp/up/$f" && gh release upload state "/tmp/up/$f" --clobber
             done
             if [ -f data/books/collector.log ]; then
